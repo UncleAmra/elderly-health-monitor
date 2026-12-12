@@ -1,8 +1,7 @@
 import os
-
-from flask import Flask, jsonify, request, session
-
-from database import init_db, get_user_by_username
+from functools import wraps
+from flask import Flask, jsonify, request, session, g
+from database import init_db, get_user_by_username, get_devices, get_vitals
 from mqtt_client import start_mqtt, stop_mqtt
 from auth import verify_password
 app = Flask(__name__)
@@ -16,7 +15,34 @@ app.config.update(
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("FLASK_SECRET_KEY is required.")
 
+def login_required(func):
+    """確認使用者已登入。"""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        user_id = session.get("user_id")
+        username = session.get("username")
+
+        if user_id is None or username is None:
+            return jsonify({"error": "Unauthorized."}), 401
+
+        user = get_user_by_username(username)
+
+        if user is None or user["id"] != user_id:
+            session.clear()
+            return jsonify({"error": "Unauthorized."}), 401
+
+        g.current_user = {
+            "id": user["id"],
+            "username": user["username"],
+            "role": user["role"]
+        }
+
+        return func(*args, **kwargs)
+
+    return wrapper
+
 @app.route("/", methods=["GET"])
+
 def index():
     return jsonify({
         "service": "Elderly Health Monitor",
@@ -74,22 +100,19 @@ def logout():
 
 
 @app.route("/api/me", methods=["GET"])
+@login_required
 def current_user():
-    if "user_id" not in session:
-        return jsonify({"error": "Unauthorized."}), 401
+    return jsonify(g.current_user), 200
 
-    user = get_user_by_username(session["username"])
+@app.route("/api/devices", methods=["GET"])
+@login_required
+def devices():
+    return jsonify(get_devices()), 200
 
-    if user is None or user["id"] != session["user_id"]:
-        session.clear()
-        return jsonify({"error": "Unauthorized."}), 401
-
-    return jsonify({
-        "id": user["id"],
-        "username": user["username"],
-        "role": user["role"]
-    }), 200
-    
+@app.route("/api/devices/<device_id>/vitals", methods=["GET"])
+@login_required
+def device_vitals(device_id):
+    return jsonify(get_vitals(device_id)), 200
 
 if __name__ == "__main__":
 
