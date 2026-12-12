@@ -1,9 +1,11 @@
 import os
 from functools import wraps
 from flask import Flask, jsonify, request, session, g
-from database import init_db, get_user_by_username, get_devices, get_vitals
+from database import init_db, get_user_by_username, get_devices, get_vitals, get_alert_recipients
 from mqtt_client import start_mqtt, stop_mqtt
 from auth import verify_password
+import hmac
+
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.getenv("FLASK_SECRET_KEY"),
@@ -113,6 +115,28 @@ def devices():
 @login_required
 def device_vitals(device_id):
     return jsonify(get_vitals(device_id)), 200
+
+@app.route("/api/alert/recipients", methods=["GET"])
+
+def alert_recipients():
+    expected_token = os.getenv("ALERT_API_TOKEN")
+
+    if not expected_token:
+        return jsonify({"error": "Service unavailable."}), 503
+
+    authorization = request.headers.get("Authorization", "")
+    expected = f"Bearer {expected_token}"
+
+    if not hmac.compare_digest(
+        authorization.encode("utf-8"),
+        expected.encode("utf-8")
+    ):
+        return jsonify({"error": "Unauthorized."}), 401
+
+    response = jsonify(get_alert_recipients())
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200
 
 if __name__ == "__main__":
 

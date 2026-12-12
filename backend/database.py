@@ -47,7 +47,16 @@ def init_db():
                 created_at TEXT NOT NULL
             );
         """)
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)")
+        }
 
+        if "telegram_chat_id" not in columns:
+            conn.execute("""
+                ALTER TABLE users
+                ADD COLUMN telegram_chat_id TEXT
+            """)
         conn.commit()
         print("[Database] Initialized successfully.")
 
@@ -194,5 +203,41 @@ def get_user_by_username(username):
 
     finally:
         conn.close()
+        
+def get_alert_recipients():
+    """取得已設定 Telegram Chat ID 的通知接收者。"""
+    conn = get_db()
+
+    try:
+        rows = conn.execute("""
+            SELECT id, username, role, telegram_chat_id
+            FROM users
+            WHERE telegram_chat_id IS NOT NULL
+              AND TRIM(telegram_chat_id) != ''
+            ORDER BY id
+        """).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
+
+def set_telegram_chat_id(user_id, chat_id):
+    """設定或解除使用者的 Telegram Chat ID。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                UPDATE users
+                SET telegram_chat_id = ?
+                WHERE id = ?
+            """, (chat_id, user_id))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
+
 if __name__ == "__main__":
     init_db()
