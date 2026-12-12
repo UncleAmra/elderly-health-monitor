@@ -47,13 +47,18 @@ sudo rmmod mqtt_synlimit                     # 卸載時會印出總共看到/�
 
 ## 4. 測試
 
-需要有程式在聽 8883（真的 Mosquitto，或臨時用 `python3 -m http.server 8883`）。
+需要有程式在聽 8883：真的 Mosquitto，或另開一個終端機跑測試用 listener
+（不要用 `python3 -m http.server`，它的佇列只有 5，同時 50 個連線會自己失敗）：
 
 ```bash
-# 未載入模組：50 個全部成功
+python3 tests/syn_burst.py --serve --port 8883
+```
+
+```bash
+# 未載入模組：50 個同時連線全部成功
 python3 tests/syn_burst.py --host 127.0.0.1 --port 8883 --count 50
 
-# 載入模組後：約 10 個成功，其餘逾時
+# 載入模組後：同一秒內約 10 個成功，其餘 40 個被丟棄
 sudo insmod kernel/mqtt_synlimit.ko
 python3 tests/syn_burst.py --host 127.0.0.1 --port 8883 --count 50
 sudo dmesg | grep mqtt_synlimit
