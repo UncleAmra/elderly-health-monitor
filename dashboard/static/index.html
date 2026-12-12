@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>獨居長者健康監測</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>獨居長者健康監測</h1>
+    <span id="updated"></span>
+  </header>
+
+  <main>
+    <section>
+      <h2>裝置</h2>
+      <table>
+        <thead><tr><th>裝置</th><th>最後一筆資料時間</th><th>狀態</th></tr></thead>
+        <tbody id="devices"><tr><td colspan="3">載入中…</td></tr></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>最近紀錄 <span id="vitals-device"></span></h2>
+      <table>
+        <thead><tr><th>收到時間</th><th>心率</th><th>跌倒</th><th>活動</th></tr></thead>
+        <tbody id="vitals"><tr><td colspan="4">點選上方裝置</td></tr></tbody>
+      </table>
+    </section>
+
+    <p id="error" hidden></p>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
