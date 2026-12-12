@@ -4,6 +4,8 @@ import paho.mqtt.client as mqtt
 import sqlite3
 from datetime import datetime
 import re
+import ssl
+from pathlib import Path
 
 from database import (
     get_server_time,
@@ -13,9 +15,13 @@ from database import (
 
 # MQTT Broker 設定
 MQTT_HOST = os.getenv("MQTT_HOST", "127.0.0.1")
-MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
 MQTT_KEEPALIVE = 60
+CERT_DIR = Path(__file__).resolve().parent.parent / "certs"
 
+CA_CERT = CERT_DIR / "ca.crt"
+CLIENT_CERT = CERT_DIR / "backend.crt"
+CLIENT_KEY = CERT_DIR / "backend.key"
 # 訂閱的 Topic
 VITALS_TOPIC = "elder/+/vitals"
 HEARTBEAT_TOPIC = "elder/+/heartbeat"
@@ -137,7 +143,7 @@ def on_message(client, userdata, message):
 
     except sqlite3.Error as error:
         print(f"[Database] Error: {error}")
-        
+
     except Exception as error:
         print(f"[MQTT] Unexpected error: {type(error).__name__}")
 
@@ -155,6 +161,22 @@ def create_mqtt_client():
     client.on_message = on_message
 
     client.reconnect_delay_set(min_delay=1, max_delay=30)
+
+    if MQTT_PORT == 8883:
+        client.tls_set(
+            ca_certs=str(CA_CERT),
+            certfile=str(CLIENT_CERT),
+            keyfile=str(CLIENT_KEY),
+            tls_version=ssl.PROTOCOL_TLS_CLIENT
+        )
+        client.tls_insecure_set(False)
+        print("[MQTT] TLS enabled.")
+
+    elif MQTT_PORT == 1883:
+        print("[MQTT] WARNING: Using unencrypted MQTT.")
+
+    else:
+        raise ValueError("Unsupported MQTT port.")
 
     return client
 
