@@ -39,6 +39,13 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_vitals_device_time
             ON vitals(device_id, received_at);
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
         """)
 
         conn.commit()
@@ -145,6 +152,47 @@ def get_vitals(device_id):
     finally:
         conn.close()
 
+def create_user(username, password_hash, role):
+    """建立使用者帳號。"""
+    conn = get_db()
 
+    try:
+        with conn:
+            cursor = conn.execute("""
+                INSERT INTO users (
+                    username,
+                    password_hash,
+                    role,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?)
+            """, (
+                username,
+                password_hash,
+                role,
+                get_server_time()
+            ))
+
+            return cursor.lastrowid
+
+    finally:
+        conn.close()
+
+
+def get_user_by_username(username):
+    """根據帳號查詢使用者。"""
+    conn = get_db()
+
+    try:
+        row = conn.execute("""
+            SELECT id, username, password_hash, role
+            FROM users
+            WHERE username = ?
+        """, (username,)).fetchone()
+
+        return dict(row) if row else None
+
+    finally:
+        conn.close()
 if __name__ == "__main__":
     init_db()
