@@ -39,8 +39,24 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_vitals_device_time
             ON vitals(device_id, received_at);
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
         """)
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)")
+        }
 
+        if "telegram_chat_id" not in columns:
+            conn.execute("""
+                ALTER TABLE users
+                ADD COLUMN telegram_chat_id TEXT
+            """)
         conn.commit()
         print("[Database] Initialized successfully.")
 
@@ -145,6 +161,83 @@ def get_vitals(device_id):
     finally:
         conn.close()
 
+def create_user(username, password_hash, role):
+    """建立使用者帳號。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                INSERT INTO users (
+                    username,
+                    password_hash,
+                    role,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?)
+            """, (
+                username,
+                password_hash,
+                role,
+                get_server_time()
+            ))
+
+            return cursor.lastrowid
+
+    finally:
+        conn.close()
+
+
+def get_user_by_username(username):
+    """根據帳號查詢使用者。"""
+    conn = get_db()
+
+    try:
+        row = conn.execute("""
+            SELECT id, username, password_hash, role
+            FROM users
+            WHERE username = ?
+        """, (username,)).fetchone()
+
+        return dict(row) if row else None
+
+    finally:
+        conn.close()
+        
+def get_alert_recipients():
+    """取得已設定 Telegram Chat ID 的通知接收者。"""
+    conn = get_db()
+
+    try:
+        rows = conn.execute("""
+            SELECT id, username, role, telegram_chat_id
+            FROM users
+            WHERE telegram_chat_id IS NOT NULL
+              AND TRIM(telegram_chat_id) != ''
+            ORDER BY id
+        """).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
+
+def set_telegram_chat_id(user_id, chat_id):
+    """設定或解除使用者的 Telegram Chat ID。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                UPDATE users
+                SET telegram_chat_id = ?
+                WHERE id = ?
+            """, (chat_id, user_id))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
 
 if __name__ == "__main__":
     init_db()
