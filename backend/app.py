@@ -5,7 +5,8 @@ from database import init_db, get_user_by_username, get_devices, get_vitals, get
 from mqtt_client import start_mqtt, stop_mqtt
 from auth import verify_password
 import hmac
-
+from datetime import datetime, timezone
+from database import record_failed_login, reset_failed_login
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.getenv("FLASK_SECRET_KEY"),
@@ -53,12 +54,18 @@ def index():
 
 
 @app.route("/api/health", methods=["GET"])
+
+
 def health_check():
     return jsonify({
         "status": "ok"
     }), 200
 
+
+# -------------------- Login --------------------
+
 @app.route("/api/login", methods=["POST"])
+
 def login():
     data = request.get_json(silent=True)
 
@@ -76,7 +83,21 @@ def login():
 
     user = get_user_by_username(username)
 
-    if user is None or not verify_password(password, user["password_hash"]):
+    if user is None:
+        return jsonify({"error": "Invalid username or password."}), 401
+
+    if user["locked_until"]:
+        locked_until = datetime.fromisoformat(user["locked_until"])
+
+        if locked_until > datetime.now(timezone.utc):
+            return jsonify({"error": "Invalid username or password."}), 401
+
+    if not verify_password(password, user["password_hash"]):
+        record_failed_login(user["id"])
+
+        return jsonify({"error": "Invalid username or password."}), 401
+
+    if not reset_failed_login(user["id"]):
         return jsonify({"error": "Invalid username or password."}), 401
 
     session.clear()
@@ -93,6 +114,7 @@ def login():
     }), 200
 
 @app.route("/api/logout", methods=["POST"])
+
 def logout():
     session.clear()
 

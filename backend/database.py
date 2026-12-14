@@ -1,10 +1,11 @@
 import sqlite3
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "health_monitor.db"
-
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_MINUTES = 15
 
 def get_db():
     """建立 SQLite 資料庫連線。"""
@@ -56,6 +57,19 @@ def init_db():
             conn.execute("""
                 ALTER TABLE users
                 ADD COLUMN telegram_chat_id TEXT
+            """)
+            
+        if "failed_attempts" not in columns:
+            conn.execute("""
+                ALTER TABLE users
+                ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0
+                CHECK (failed_attempts >= 0)
+            """)
+
+        if "locked_until" not in columns:
+            conn.execute("""
+                ALTER TABLE users
+                ADD COLUMN locked_until TEXT
             """)
         conn.commit()
         print("[Database] Initialized successfully.")
@@ -194,7 +208,8 @@ def get_user_by_username(username):
 
     try:
         row = conn.execute("""
-            SELECT id, username, password_hash, role
+            SELECT id, username, password_hash, role,
+                failed_attempts, locked_until
             FROM users
             WHERE username = ?
         """, (username,)).fetchone()
@@ -239,5 +254,79 @@ def set_telegram_chat_id(user_id, chat_id):
     finally:
         conn.close()
 
+def record_failed_login(user_id):
+    """記錄登入失敗，達到上限時鎖定帳號。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            user = conn.execute("""
+                SELECT failed_attempts, locked_until
+                FROM users
+                WHERE id = ?
+            """, (user_id,)).fetchone()
+
+            if user is None:
+                return None
+
+            now = datetime.now(timezone.utc)
+            attempts = user["failed_attempts"]
+
+            if user["locked_until"]:
+                locked_until = datetime.fromisoformat(
+                    user["locked_until"]
+                )
+
+                if locked_until > now:
+                    return user["locked_until"]
+
+                attempts = 0
+
+            attempts += 1
+            locked_until = None
+
+            if attempts >= MAX_LOGIN_ATTEMPTS:
+                locked_until = (
+                    now + timedelta(minutes=LOCKOUT_MINUTES)
+                ).isoformat()
+
+            conn.execute("""
+                UPDATE users
+                SET failed_attempts = ?, locked_until = ?
+                WHERE id = ?
+            """, (attempts, locked_until, user_id))
+
+            return locked_until
+
+    finally:
+        conn.close()
+        
+def reset_failed_login(user_id):
+    """確認帳號未被鎖定，並重置登入失敗紀錄。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            now = get_server_time()
+
+            cursor = conn.execute("""
+                UPDATE users
+                SET failed_attempts = 0,
+                    locked_until = NULL
+                WHERE id = ?
+                  AND (
+                      locked_until IS NULL
+                      OR locked_until <= ?
+                  )
+            """, (user_id, now))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
 if __name__ == "__main__":
     init_db()
