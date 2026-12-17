@@ -7,7 +7,19 @@ DB_PATH = BASE_DIR / "health_monitor.db"
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
 SESSION_DURATION_MINUTES = 30
+# ==================================================
+# RBAC Role Definitions
+# ==================================================
 
+ROLE_FAMILY = "family"
+ROLE_DOCTOR = "doctor"
+ROLE_CAREGIVER = "caregiver"
+
+VALID_ROLES = frozenset({
+    ROLE_FAMILY,
+    ROLE_DOCTOR,
+    ROLE_CAREGIVER
+})
 def get_db():
     """建立 SQLite 資料庫連線。"""
     conn = sqlite3.connect(DB_PATH, timeout=10)
@@ -61,6 +73,25 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_sessions_user_id
             ON sessions(user_id);
+            
+                        -- ==================== Device Permissions Table ====================
+
+            CREATE TABLE IF NOT EXISTS device_permissions (
+                user_id INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                granted_at TEXT NOT NULL,
+
+                PRIMARY KEY (user_id, device_id),
+
+                FOREIGN KEY (user_id)
+                    REFERENCES users(id) ON DELETE CASCADE,
+
+                FOREIGN KEY (device_id)
+                    REFERENCES devices(device_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_permissions_device_id
+            ON device_permissions(device_id);
         """)
         columns = {
             row["name"]
@@ -191,6 +222,10 @@ def get_vitals(device_id):
 
 def create_user(username, password_hash, role):
     """建立使用者帳號。"""
+
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise ValueError("Invalid user role.")
+
     conn = get_db()
 
     try:
@@ -232,19 +267,34 @@ def get_user_by_username(username):
 
     finally:
         conn.close()
-        
-def get_alert_recipients():
-    """取得已設定 Telegram Chat ID 的通知接收者。"""
+
+# -------------------- Authorized Alert Recipients --------------------
+
+def get_alert_recipients(device_id):
+    """取得指定裝置有權接收警報的使用者。"""
+
     conn = get_db()
 
     try:
         rows = conn.execute("""
-            SELECT id, username, role, telegram_chat_id
+            SELECT
+                users.id,
+                users.username,
+                users.role,
+                users.telegram_chat_id
             FROM users
-            WHERE telegram_chat_id IS NOT NULL
-              AND TRIM(telegram_chat_id) != ''
-            ORDER BY id
-        """).fetchall()
+            JOIN device_permissions
+                ON users.id = device_permissions.user_id
+            WHERE device_permissions.device_id = ?
+              AND users.role IN (?, ?)
+              AND users.telegram_chat_id IS NOT NULL
+              AND TRIM(users.telegram_chat_id) != ''
+            ORDER BY users.id
+        """, (
+            device_id,
+            ROLE_FAMILY,
+            ROLE_CAREGIVER
+        )).fetchall()
 
         return [dict(row) for row in rows]
 
@@ -422,7 +472,250 @@ def revoke_session(session_id):
     finally:
         conn.close()
 
+# ==================================================
+# Device Permission Management
+# ==================================================
 
+def assign_family_device(user_id, device_id):
+    """由管理流程建立家屬與裝置的初始關聯。"""
+
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                INSERT INTO device_permissions (
+                    user_id,
+                    device_id,
+                    granted_at
+                )
+                SELECT id, ?, ?
+                FROM users
+                WHERE id = ?
+                  AND role = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM devices
+                      WHERE device_id = ?
+                  )
+                ON CONFLICT(user_id, device_id) DO NOTHING
+            """, (
+                device_id,
+                get_server_time(),
+                user_id,
+                ROLE_FAMILY,
+                device_id
+            ))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
+
+# -------------------- Grant Device Permission --------------------
+
+def grant_device_permission(family_id, target_user_id, device_id):
+    """授權醫師或照護人員存取指定裝置。"""
+
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                INSERT INTO device_permissions (
+                    user_id,
+                    device_id,
+                    granted_at
+                )
+                SELECT target.id, ?, ?
+                FROM users AS target
+                WHERE target.id = ?
+                  AND target.role IN (?, ?)
+                  AND EXISTS (
+                      SELECT 1
+                      FROM device_permissions AS permission
+                      JOIN users AS owner
+                          ON owner.id = permission.user_id
+                      WHERE owner.id = ?
+                        AND owner.role = ?
+                        AND permission.device_id = ?
+                  )
+                ON CONFLICT(user_id, device_id) DO NOTHING
+            """, (
+                device_id,
+                get_server_time(),
+                target_user_id,
+                ROLE_DOCTOR,
+                ROLE_CAREGIVER,
+                family_id,
+                ROLE_FAMILY,
+                device_id
+            ))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
+        
+# -------------------- Revoke Device Permission --------------------
+
+def revoke_device_permission(family_id, target_user_id, device_id):
+    """撤銷醫師或照護人員的指定裝置權限。"""
+
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                DELETE FROM device_permissions
+                WHERE user_id = ?
+                  AND device_id = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM users
+                      WHERE id = ?
+                        AND role IN (?, ?)
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM device_permissions AS permission
+                      JOIN users AS owner
+                          ON owner.id = permission.user_id
+                      WHERE owner.id = ?
+                        AND owner.role = ?
+                        AND permission.device_id = ?
+                  )
+            """, (
+                target_user_id,
+                device_id,
+                target_user_id,
+                ROLE_DOCTOR,
+                ROLE_CAREGIVER,
+                family_id,
+                ROLE_FAMILY,
+                device_id
+            ))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
+        
+# -------------------- Authorized Device Query --------------------
+
+def get_authorized_devices(user_id):
+    """取得使用者有權查看的裝置清單。"""
+
+    conn = get_db()
+
+    try:
+        rows = conn.execute("""
+            SELECT devices.device_id, devices.last_seen
+            FROM devices
+            JOIN device_permissions
+                ON devices.device_id = device_permissions.device_id
+            JOIN users
+                ON users.id = device_permissions.user_id
+            WHERE users.id = ?
+              AND users.role IN (?, ?)
+            ORDER BY devices.device_id
+        """, (
+            user_id,
+            ROLE_FAMILY,
+            ROLE_DOCTOR
+        )).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
+        
+# -------------------- Authorized Vitals Query --------------------
+
+def get_authorized_vitals(user_id, device_id):
+    """取得使用者有權查看的最近 100 筆健康資料。"""
+
+    conn = get_db()
+
+    try:
+        rows = conn.execute("""
+            SELECT vitals.*
+            FROM device_permissions AS permission
+            JOIN users
+                ON users.id = permission.user_id
+            LEFT JOIN vitals
+                ON vitals.device_id = permission.device_id
+            WHERE permission.user_id = ?
+              AND permission.device_id = ?
+              AND users.role IN (?, ?)
+            ORDER BY vitals.received_at DESC, vitals.id DESC
+            LIMIT 100
+        """, (
+            user_id,
+            device_id,
+            ROLE_FAMILY,
+            ROLE_DOCTOR
+        )).fetchall()
+
+        if not rows:
+            return None
+
+        if rows[0]["id"] is None:
+            return []
+
+        return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
+        
+# -------------------- Permission List Query --------------------
+
+def get_device_permissions(family_id, device_id):
+    """取得家屬所管理裝置的授權名單。"""
+
+    conn = get_db()
+
+    try:
+        rows = conn.execute("""
+            SELECT granted.*
+            FROM device_permissions AS ownership
+            JOIN users AS owner
+                ON owner.id = ownership.user_id
+            LEFT JOIN (
+                SELECT
+                    permission.device_id,
+                    target.id AS user_id,
+                    target.username,
+                    target.role,
+                    permission.granted_at
+                FROM device_permissions AS permission
+                JOIN users AS target
+                    ON target.id = permission.user_id
+                WHERE target.role IN (?, ?)
+            ) AS granted
+                ON granted.device_id = ownership.device_id
+            WHERE ownership.user_id = ?
+              AND ownership.device_id = ?
+              AND owner.role = ?
+            ORDER BY granted.user_id
+        """, (
+            ROLE_DOCTOR,
+            ROLE_CAREGIVER,
+            family_id,
+            device_id,
+            ROLE_FAMILY
+        )).fetchall()
+
+        if not rows:
+            return None
+
+        if rows[0]["user_id"] is None:
+            return []
+
+        return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
 # ==================== Main ====================
 
 if __name__ == "__main__":

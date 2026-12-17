@@ -1,13 +1,18 @@
 import os
+import re
 from functools import wraps
 from flask import Flask, jsonify, request, session, g
 from database import init_db, get_user_by_username, get_devices, get_vitals, get_alert_recipients
 from mqtt_client import start_mqtt, stop_mqtt
 from auth import verify_password, DUMMY_PASSWORD_HASH
 from database import create_session, validate_session, revoke_session
+from database import get_authorized_devices, get_authorized_vitals
 import hmac
 from datetime import datetime, timezone
 from database import record_failed_login, reset_failed_login
+from database import ROLE_FAMILY, ROLE_DOCTOR, ROLE_CAREGIVER
+from database import grant_device_permission, revoke_device_permission
+from database import get_device_permissions
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.getenv("FLASK_SECRET_KEY"),
@@ -54,6 +59,28 @@ def login_required(func):
         return func(*args, **kwargs)
 
     return wrapper
+
+# ==================================================
+# Role-Based Access Control (RBAC)
+# ==================================================
+
+def role_required(*allowed_roles):
+    """確認使用者已登入且具有指定角色權限。"""
+
+    def decorator(func):
+
+        @login_required
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+
+            if g.current_user["role"] not in allowed_roles:
+                return jsonify({"error": "Forbidden."}), 403
+
+            return func(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 @app.route("/", methods=["GET"])
 
@@ -161,15 +188,101 @@ def logout():
 def current_user():
     return jsonify(g.current_user), 200
 
+# -------------------- Authorized Devices API --------------------
+
 @app.route("/api/devices", methods=["GET"])
-@login_required
+@role_required(ROLE_FAMILY, ROLE_DOCTOR)
 def devices():
-    return jsonify(get_devices()), 200
+    user_id = g.current_user["id"]
+
+    response = jsonify(get_authorized_devices(user_id))
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200
+
+# -------------------- Authorized Vitals API --------------------
 
 @app.route("/api/devices/<device_id>/vitals", methods=["GET"])
-@login_required
+@role_required(ROLE_FAMILY, ROLE_DOCTOR)
 def device_vitals(device_id):
-    return jsonify(get_vitals(device_id)), 200
+    user_id = g.current_user["id"]
+
+    records = get_authorized_vitals(user_id, device_id)
+
+    if records is None:
+        return jsonify({"error": "Forbidden."}), 403
+
+    response = jsonify(records)
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200
+
+# ==================================================
+# Family Permission Management API
+# ==================================================
+
+@app.route(
+    "/api/devices/<device_id>/permissions/<int:target_user_id>",
+    methods=["PUT", "DELETE"]
+)
+@role_required(ROLE_FAMILY)
+def manage_device_permission(device_id, target_user_id):
+
+    family_id = g.current_user["id"]
+
+    if not 1 <= target_user_id <= 2**63 - 1:
+        return jsonify({"error": "Invalid user ID."}), 400
+
+    if request.method == "PUT":
+        success = grant_device_permission(
+            family_id,
+            target_user_id,
+            device_id
+        )
+
+        message = "Permission granted."
+
+    else:
+        success = revoke_device_permission(
+            family_id,
+            target_user_id,
+            device_id
+        )
+
+        message = "Permission revoked."
+
+    if not success:
+        return jsonify({
+            "error": "Permission operation denied."
+        }), 403
+
+    return jsonify({
+        "message": message
+    }), 200
+
+# -------------------- Permission List API --------------------
+
+@app.route(
+    "/api/devices/<device_id>/permissions",
+    methods=["GET"]
+)
+@role_required(ROLE_FAMILY)
+def list_device_permissions(device_id):
+
+    family_id = g.current_user["id"]
+
+    permissions = get_device_permissions(
+        family_id,
+        device_id
+    )
+
+    if permissions is None:
+        return jsonify({"error": "Forbidden."}), 403
+
+    response = jsonify(permissions)
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200
 
 @app.route("/api/alert/recipients", methods=["GET"])
 
@@ -188,7 +301,19 @@ def alert_recipients():
     ):
         return jsonify({"error": "Unauthorized."}), 401
 
-    response = jsonify(get_alert_recipients())
+    # -------------------- Device ID Validation --------------------
+
+    device_ids = request.args.getlist("device_id")
+
+    if (
+        len(device_ids) != 1
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", device_ids[0])
+    ):
+        return jsonify({"error": "Invalid or missing device ID."}), 400
+
+    device_id = device_ids[0]
+
+    response = jsonify(get_alert_recipients(device_id))
     response.headers["Cache-Control"] = "no-store"
 
     return response, 200
