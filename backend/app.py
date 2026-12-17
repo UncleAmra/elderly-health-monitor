@@ -15,6 +15,12 @@ from database import grant_device_permission, revoke_device_permission
 from database import get_device_permissions
 import sqlite3
 from database import write_access_log   
+from database import (
+    create_telegram_bind_code,
+    confirm_telegram_binding,
+    set_telegram_chat_id,
+    TELEGRAM_BIND_DURATION_MINUTES
+)
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.getenv("FLASK_SECRET_KEY"),
@@ -370,6 +376,32 @@ def list_device_permissions(device_id):
     response.headers["Cache-Control"] = "no-store"
 
     return response, 200
+# ==================================================
+# Telegram Binding API
+# ==================================================
+
+@app.route("/api/telegram/bind/code", methods=["POST"])
+@role_required(ROLE_FAMILY, ROLE_CAREGIVER)
+def request_telegram_bind_code():
+
+    if not isinstance(request.get_json(silent=True), dict):
+        return jsonify({"error": "Invalid request."}), 400
+
+    user_id = g.current_user["id"]
+
+    code = create_telegram_bind_code(user_id)
+
+    if code is None:
+        return jsonify({"error": "Forbidden."}), 403
+
+    response = jsonify({
+        "code": code,
+        "expires_in": TELEGRAM_BIND_DURATION_MINUTES * 60
+    })
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200
 
 @app.route("/api/alert/recipients", methods=["GET"])
 
@@ -404,6 +436,59 @@ def alert_recipients():
     response.headers["Cache-Control"] = "no-store"
 
     return response, 200
+
+# -------------------- Confirm Telegram Binding API --------------------
+
+@app.route("/api/telegram/bind/confirm", methods=["POST"])
+def confirm_telegram_bind():
+
+    expected_token = os.getenv("TELEGRAM_BIND_API_TOKEN")
+
+    if not expected_token:
+        return jsonify({"error": "Service unavailable."}), 503
+
+    authorization = request.headers.get("Authorization", "")
+    expected = f"Bearer {expected_token}"
+
+    if not hmac.compare_digest(
+        authorization.encode("utf-8"),
+        expected.encode("utf-8")
+    ):
+        return jsonify({"error": "Unauthorized."}), 401
+
+    g.service_authenticated = True
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request."}), 400
+
+    code = data.get("code")
+    chat_id = data.get("chat_id")
+
+    if not confirm_telegram_binding(code, chat_id):
+        return jsonify({
+            "error": "Invalid or expired binding request."
+        }), 400
+
+    return jsonify({
+        "message": "Telegram binding successful."
+    }), 200
+
+# -------------------- Remove Telegram Binding API --------------------
+
+@app.route("/api/telegram/bind", methods=["DELETE"])
+@role_required(ROLE_FAMILY, ROLE_CAREGIVER)
+def remove_telegram_binding():
+
+    user_id = g.current_user["id"]
+
+    if not set_telegram_chat_id(user_id, None):
+        return jsonify({"error": "Forbidden."}), 403
+
+    return jsonify({
+        "message": "Telegram binding removed."
+    }), 200
 
 if __name__ == "__main__":
 

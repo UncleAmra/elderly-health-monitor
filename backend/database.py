@@ -1,4 +1,6 @@
 import sqlite3
+import re
+import hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import secrets
@@ -7,6 +9,7 @@ DB_PATH = BASE_DIR / "health_monitor.db"
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
 SESSION_DURATION_MINUTES = 30
+TELEGRAM_BIND_DURATION_MINUTES = 5
 # ==================================================
 # RBAC Role Definitions
 # ==================================================
@@ -115,6 +118,17 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_access_logs_user
             ON access_logs(user_id);
+                        -- ==================== Telegram Binding Codes ====================
+
+            CREATE TABLE IF NOT EXISTS telegram_bind_codes (
+                user_id INTEGER PRIMARY KEY,
+                code_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+
+                FOREIGN KEY (user_id)
+                    REFERENCES users(id) ON DELETE CASCADE
+            );
         """)
         columns = {
             row["name"]
@@ -126,6 +140,19 @@ def init_db():
                 ALTER TABLE users
                 ADD COLUMN telegram_chat_id TEXT
             """)
+        
+        if "telegram_verified_at" not in columns:
+            conn.execute("""
+                ALTER TABLE users
+                ADD COLUMN telegram_verified_at TEXT
+            """)
+
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_verified_telegram_chat
+            ON users(telegram_chat_id)
+            WHERE telegram_verified_at IS NOT NULL
+              AND telegram_chat_id IS NOT NULL
+        """)
             
         if "failed_attempts" not in columns:
             conn.execute("""
@@ -309,9 +336,10 @@ def get_alert_recipients(device_id):
             JOIN device_permissions
                 ON users.id = device_permissions.user_id
             WHERE device_permissions.device_id = ?
-              AND users.role IN (?, ?)
-              AND users.telegram_chat_id IS NOT NULL
-              AND TRIM(users.telegram_chat_id) != ''
+            AND users.role IN (?, ?)
+            AND users.telegram_chat_id IS NOT NULL
+            AND TRIM(users.telegram_chat_id) != ''
+            AND users.telegram_verified_at IS NOT NULL
             ORDER BY users.id
         """, (
             device_id,
@@ -324,19 +352,31 @@ def get_alert_recipients(device_id):
     finally:
         conn.close()
 
+# -------------------- Reset Telegram Binding --------------------
+
 def set_telegram_chat_id(user_id, chat_id):
-    """設定或解除使用者的 Telegram Chat ID。"""
+    """設定或解除 Chat ID，並清除既有驗證狀態。"""
+
     conn = get_db()
 
     try:
         with conn:
             cursor = conn.execute("""
                 UPDATE users
-                SET telegram_chat_id = ?
+                SET telegram_chat_id = ?,
+                    telegram_verified_at = NULL
                 WHERE id = ?
             """, (chat_id, user_id))
 
-            return cursor.rowcount == 1
+            if cursor.rowcount != 1:
+                return False
+
+            conn.execute("""
+                DELETE FROM telegram_bind_codes
+                WHERE user_id = ?
+            """, (user_id,))
+
+            return True
 
     finally:
         conn.close()
@@ -787,6 +827,144 @@ def write_access_log(
                 status_code,
                 source_ip
             ))
+
+    finally:
+        conn.close()
+        
+# ==================================================
+# Telegram Binding Verification
+# ==================================================
+
+def create_telegram_bind_code(user_id):
+    """產生有效期限為 5 分鐘的一次性綁定碼。"""
+
+    code = secrets.token_urlsafe(24)
+    code_hash = hashlib.sha256(
+        code.encode("utf-8")
+    ).hexdigest()
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(
+        minutes=TELEGRAM_BIND_DURATION_MINUTES
+    )
+
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                INSERT INTO telegram_bind_codes (
+                    user_id,
+                    code_hash,
+                    created_at,
+                    expires_at
+                )
+                SELECT id, ?, ?, ?
+                FROM users
+                WHERE id = ?
+                  AND role IN (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    code_hash = excluded.code_hash,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
+            """, (
+                code_hash,
+                now.isoformat(),
+                expires_at.isoformat(),
+                user_id,
+                ROLE_FAMILY,
+                ROLE_CAREGIVER
+            ))
+
+            if cursor.rowcount != 1:
+                return None
+
+        return code
+
+    finally:
+        conn.close()
+        
+# -------------------- Confirm Telegram Binding --------------------
+
+def confirm_telegram_binding(code, chat_id):
+    """驗證一次性綁定碼並建立 Telegram 綁定。"""
+
+    if not isinstance(code, str):
+        return False
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32}", code):
+        return False
+
+    if not isinstance(chat_id, str):
+        return False
+
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", chat_id):
+        return False
+
+    if int(chat_id) > 2**63 - 1:
+        return False
+
+    code_hash = hashlib.sha256(
+        code.encode("utf-8")
+    ).hexdigest()
+
+    conn = get_db()
+
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            now = get_server_time()
+
+            binding = conn.execute("""
+                SELECT telegram_bind_codes.user_id
+                FROM telegram_bind_codes
+                JOIN users
+                    ON users.id = telegram_bind_codes.user_id
+                WHERE code_hash = ?
+                  AND expires_at > ?
+                  AND users.role IN (?, ?)
+            """, (
+                code_hash,
+                now,
+                ROLE_FAMILY,
+                ROLE_CAREGIVER
+            )).fetchone()
+
+            if binding is None:
+                return False
+
+            user_id = binding["user_id"]
+
+            cursor = conn.execute("""
+                UPDATE users
+                SET telegram_chat_id = ?,
+                    telegram_verified_at = ?
+                WHERE id = ?
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM users AS other
+                      WHERE other.telegram_chat_id = ?
+                        AND other.telegram_verified_at IS NOT NULL
+                        AND other.id != ?
+                  )
+            """, (
+                chat_id,
+                now,
+                user_id,
+                chat_id,
+                user_id
+            ))
+
+            if cursor.rowcount != 1:
+                return False
+
+            conn.execute("""
+                DELETE FROM telegram_bind_codes
+                WHERE user_id = ?
+            """, (user_id,))
+
+            return True
 
     finally:
         conn.close()
