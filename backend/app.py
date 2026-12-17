@@ -13,6 +13,8 @@ from database import record_failed_login, reset_failed_login
 from database import ROLE_FAMILY, ROLE_DOCTOR, ROLE_CAREGIVER
 from database import grant_device_permission, revoke_device_permission
 from database import get_device_permissions
+import sqlite3
+from database import write_access_log   
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.getenv("FLASK_SECRET_KEY"),
@@ -82,6 +84,71 @@ def role_required(*allowed_roles):
 
     return decorator
 
+# ==================================================
+# Automatic Access Logging
+# ==================================================
+
+@app.after_request
+def log_api_access(response):
+
+    if not request.path.startswith("/api/"):
+        return response
+
+    user = getattr(g, "current_user", None)
+
+    actor_type = "anonymous"
+    user_id = None
+    role = None
+
+    if user is not None:
+        actor_type = "user"
+        user_id = user["id"]
+        role = user["role"]
+
+    elif getattr(g, "service_authenticated", False):
+        actor_type = "service"
+
+    # Record the route template instead of the raw URL
+    endpoint = (
+        request.url_rule.rule
+        if request.url_rule
+        else "/api/<unmatched>"
+    )
+
+    view_args = request.view_args or {}
+
+    device_id = view_args.get("device_id")
+
+    if device_id is None:
+        device_id = getattr(g, "alert_device_id", None)
+
+    if device_id is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", device_id):
+            device_id = None
+
+    target_user_id = view_args.get("target_user_id")
+
+    if target_user_id is not None:
+        if not 1 <= target_user_id <= 2**63 - 1:
+            target_user_id = None
+
+    try:
+        write_access_log(
+            actor_type=actor_type,
+            user_id=user_id,
+            role=role,
+            method=request.method,
+            endpoint=endpoint,
+            device_id=device_id,
+            target_user_id=target_user_id,
+            status_code=response.status_code,
+            source_ip=request.remote_addr
+        )
+
+    except sqlite3.Error:
+        app.logger.error("Access log write failed.")
+
+    return response
 @app.route("/", methods=["GET"])
 
 def index():
@@ -155,7 +222,12 @@ def login():
     session["user_id"] = user["id"]
     session["username"] = user["username"]
     session["session_id"] = new_session_id
-
+    # Identify the authenticated user for access logging
+    g.current_user = {
+        "id": user["id"],
+        "username": user["username"],
+        "role": user["role"]
+    }
     return jsonify({
         "message": "Login successful.",
         "user": {
@@ -171,7 +243,23 @@ def login():
 
 @app.route("/api/logout", methods=["POST"])
 def logout():
+
     session_id = session.get("session_id")
+    user_id = session.get("user_id")
+    username = session.get("username")
+
+    # Verify identity before clearing the session
+    if session_id and user_id is not None and username:
+
+        if validate_session(session_id, user_id):
+            user = get_user_by_username(username)
+
+            if user is not None and user["id"] == user_id:
+                g.current_user = {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "role": user["role"]
+                }
 
     if session_id:
         revoke_session(session_id)
@@ -181,7 +269,6 @@ def logout():
     return jsonify({
         "message": "Logout successful."
     }), 200
-
 
 @app.route("/api/me", methods=["GET"])
 @login_required
@@ -300,7 +387,7 @@ def alert_recipients():
         expected.encode("utf-8")
     ):
         return jsonify({"error": "Unauthorized."}), 401
-
+    g.service_authenticated = True
     # -------------------- Device ID Validation --------------------
 
     device_ids = request.args.getlist("device_id")
@@ -310,8 +397,8 @@ def alert_recipients():
         or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", device_ids[0])
     ):
         return jsonify({"error": "Invalid or missing device ID."}), 400
-
     device_id = device_ids[0]
+    g.alert_device_id = device_id
 
     response = jsonify(get_alert_recipients(device_id))
     response.headers["Cache-Control"] = "no-store"

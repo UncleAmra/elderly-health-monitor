@@ -92,6 +92,29 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_permissions_device_id
             ON device_permissions(device_id);
+            
+                        -- ==================== Access Logs Table ====================
+
+            CREATE TABLE IF NOT EXISTS access_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                actor_type TEXT NOT NULL
+                    CHECK (actor_type IN ('anonymous', 'user', 'service')),
+                user_id INTEGER,
+                role TEXT,
+                method TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                device_id TEXT,
+                target_user_id INTEGER,
+                status_code INTEGER NOT NULL,
+                source_ip TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_access_logs_time
+            ON access_logs(occurred_at);
+
+            CREATE INDEX IF NOT EXISTS idx_access_logs_user
+            ON access_logs(user_id);
         """)
         columns = {
             row["name"]
@@ -713,6 +736,57 @@ def get_device_permissions(family_id, device_id):
             return []
 
         return [dict(row) for row in rows]
+
+    finally:
+        conn.close()
+        
+# ==================================================
+# Access Logging
+# ==================================================
+
+def write_access_log(
+    actor_type,
+    user_id,
+    role,
+    method,
+    endpoint,
+    device_id,
+    target_user_id,
+    status_code,
+    source_ip
+):
+    """記錄一次 API 存取行為。"""
+
+    conn = get_db()
+
+    try:
+        with conn:
+            conn.execute("""
+                INSERT INTO access_logs (
+                    occurred_at,
+                    actor_type,
+                    user_id,
+                    role,
+                    method,
+                    endpoint,
+                    device_id,
+                    target_user_id,
+                    status_code,
+                    source_ip
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                get_server_time(),
+                actor_type,
+                user_id,
+                role,
+                method,
+                endpoint,
+                device_id,
+                target_user_id,
+                status_code,
+                source_ip
+            ))
 
     finally:
         conn.close()
