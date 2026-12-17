@@ -1,5 +1,5 @@
 import bcrypt
-
+import secrets
 
 def hash_password(password):
     """將密碼轉換為 bcrypt 雜湊值。"""
@@ -23,3 +23,11 @@ def verify_password(password, password_hash):
         )
     except (ValueError, TypeError):
         return False
+    
+# ==================================================
+# Login Timing Protection
+# ==================================================
+
+DUMMY_PASSWORD_HASH = hash_password(
+    secrets.token_urlsafe(32)
+)

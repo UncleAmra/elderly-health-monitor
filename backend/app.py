@@ -3,7 +3,7 @@ from functools import wraps
 from flask import Flask, jsonify, request, session, g
 from database import init_db, get_user_by_username, get_devices, get_vitals, get_alert_recipients
 from mqtt_client import start_mqtt, stop_mqtt
-from auth import verify_password
+from auth import verify_password, DUMMY_PASSWORD_HASH
 from database import create_session, validate_session, revoke_session
 import hmac
 from datetime import datetime, timezone
@@ -92,15 +92,19 @@ def login():
     if not username or not 1 <= len(password.encode("utf-8")) <= 72:
         return jsonify({"error": "Invalid credentials."}), 400
 
+    # -------------------- Credential Verification --------------------
+
     user = get_user_by_username(username)
 
     if user is None:
+        verify_password(password, DUMMY_PASSWORD_HASH)
         return jsonify({"error": "Invalid username or password."}), 401
 
     if user["locked_until"]:
         locked_until = datetime.fromisoformat(user["locked_until"])
 
         if locked_until > datetime.now(timezone.utc):
+            verify_password(password, DUMMY_PASSWORD_HASH)
             return jsonify({"error": "Invalid username or password."}), 401
 
     if not verify_password(password, user["password_hash"]):
