@@ -4,6 +4,7 @@ from flask import Flask, jsonify, request, session, g
 from database import init_db, get_user_by_username, get_devices, get_vitals, get_alert_recipients
 from mqtt_client import start_mqtt, stop_mqtt
 from auth import verify_password
+from database import create_session, validate_session, revoke_session
 import hmac
 from datetime import datetime, timezone
 from database import record_failed_login, reset_failed_login
@@ -18,14 +19,24 @@ app.config.update(
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("FLASK_SECRET_KEY is required.")
 
+# ==================================================
+# Authentication Decorator
+# ==================================================
+
 def login_required(func):
-    """確認使用者已登入。"""
+    """確認使用者已登入且 Session 有效。"""
     @wraps(func)
     def wrapper(*args, **kwargs):
         user_id = session.get("user_id")
         username = session.get("username")
+        session_id = session.get("session_id")
 
-        if user_id is None or username is None:
+        if user_id is None or username is None or session_id is None:
+            session.clear()
+            return jsonify({"error": "Unauthorized."}), 401
+
+        if not validate_session(session_id, user_id):
+            session.clear()
             return jsonify({"error": "Unauthorized."}), 401
 
         user = get_user_by_username(username)
@@ -100,9 +111,19 @@ def login():
     if not reset_failed_login(user["id"]):
         return jsonify({"error": "Invalid username or password."}), 401
 
+    # -------------------- Session Creation --------------------
+
+    old_session_id = session.get("session_id")
+
+    if old_session_id:
+        revoke_session(old_session_id)
+
+    new_session_id = create_session(user["id"])
+
     session.clear()
     session["user_id"] = user["id"]
     session["username"] = user["username"]
+    session["session_id"] = new_session_id
 
     return jsonify({
         "message": "Login successful.",
@@ -113,9 +134,17 @@ def login():
         }
     }), 200
 
-@app.route("/api/logout", methods=["POST"])
+# ==================================================
+# Logout
+# ==================================================
 
+@app.route("/api/logout", methods=["POST"])
 def logout():
+    session_id = session.get("session_id")
+
+    if session_id:
+        revoke_session(session_id)
+
     session.clear()
 
     return jsonify({

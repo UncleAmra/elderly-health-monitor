@@ -1,11 +1,12 @@
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-
+import secrets
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "health_monitor.db"
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
+SESSION_DURATION_MINUTES = 30
 
 def get_db():
     """建立 SQLite 資料庫連線。"""
@@ -47,6 +48,19 @@ def init_db():
                 role TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            -- ==================== Sessions Table ====================
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id)
+                    REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+            ON sessions(user_id);
         """)
         columns = {
             row["name"]
@@ -328,5 +342,88 @@ def reset_failed_login(user_id):
 
     finally:
         conn.close()
+        
+# ==================================================
+# Session Management
+# ==================================================
+
+def create_session(user_id):
+    """建立具有有效期限的 Session。"""
+    session_id = secrets.token_urlsafe(32)
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(
+        minutes=SESSION_DURATION_MINUTES
+    )
+
+    conn = get_db()
+
+    try:
+        with conn:
+            conn.execute("""
+                INSERT INTO sessions (
+                    session_id,
+                    user_id,
+                    created_at,
+                    expires_at
+                )
+                VALUES (?, ?, ?, ?)
+            """, (
+                session_id,
+                user_id,
+                now.isoformat(),
+                expires_at.isoformat()
+            ))
+
+        return session_id
+
+    finally:
+        conn.close()
+
+# -------------------- Session Validation --------------------
+
+def validate_session(session_id, user_id):
+    """驗證 Session 是否存在、屬於該使用者且尚未過期。"""
+    conn = get_db()
+
+    try:
+        row = conn.execute("""
+            SELECT session_id
+            FROM sessions
+            WHERE session_id = ?
+              AND user_id = ?
+              AND expires_at > ?
+        """, (
+            session_id,
+            user_id,
+            get_server_time()
+        )).fetchone()
+
+        return row is not None
+
+    finally:
+        conn.close()
+
+# -------------------- Session Revocation --------------------
+
+def revoke_session(session_id):
+    """撤銷指定的 Session，使舊 Cookie 失效。"""
+    conn = get_db()
+
+    try:
+        with conn:
+            cursor = conn.execute("""
+                DELETE FROM sessions
+                WHERE session_id = ?
+            """, (session_id,))
+
+            return cursor.rowcount == 1
+
+    finally:
+        conn.close()
+
+
+# ==================== Main ====================
+
 if __name__ == "__main__":
     init_db()
