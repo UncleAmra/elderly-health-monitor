@@ -91,27 +91,52 @@ def build_message(device_id, alert_type):
     )
 
 
+def release_cooldown(device_id, alert_type, sent_at):
+    """發送失敗時取消冷卻，讓下一筆異常資料可以重試。
+    只取消「這一次」的紀錄：如果期間已有更新的成功發送，就不動它。"""
+    key = (device_id, alert_type)
+    with _lock:
+        if _last_sent.get(key) == sent_at:
+            del _last_sent[key]
+
+
 def _send_telegram(chat_id, text):
+    """回傳 True 表示 Telegram 確認收到（ok=true），其他情況都回傳 False。"""
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token or not chat_id:
         print("[Alert] Telegram 未設定，略過發送")
-        return
+        return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     body = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
     try:
         with urllib.request.urlopen(url, data=body, timeout=10) as response:
-            ok = json.load(response).get("ok")
+            ok = json.load(response).get("ok") is True
         print(f"[Alert] Telegram 發送結果：{ok}")
+        return ok
     except Exception as error:
         # 只印錯誤類型：錯誤訊息裡可能含有帶 token 的網址
         print(f"[Alert] Telegram 發送失敗：{type(error).__name__}")
+        return False
+
+
+def _deliver(device_id, alert_type, chat_id, text, sent_at):
+    """實際發送；失敗就取消冷卻，避免警報被吃掉 5 分鐘。"""
+    if not _send_telegram(chat_id, text):
+        release_cooldown(device_id, alert_type, sent_at)
+        print(f"[Alert] 發送失敗，已取消冷卻，下一筆異常會重試：{device_id} {alert_type}")
 
 
 def send_alert(device_id, alert_type):
-    """發送警報（背景執行緒，不會卡住 MQTT 接收）。"""
-    if not should_send(device_id, alert_type):
+    """發送警報（背景執行緒，不會卡住 MQTT 接收）。
+    先登記冷卻再發送，避免同時進來的多筆資料重複通知；發送失敗時再取消。"""
+    sent_at = time.monotonic()
+    if not should_send(device_id, alert_type, sent_at):
         print(f"[Alert] 冷卻中，略過：{device_id} {alert_type}")
         return
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     text = build_message(device_id, alert_type)
-    threading.Thread(target=_send_telegram, args=(chat_id, text), daemon=True).start()
+    threading.Thread(
+        target=_deliver,
+        args=(device_id, alert_type, chat_id, text, sent_at),
+        daemon=True,
+    ).start()
