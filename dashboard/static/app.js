@@ -42,8 +42,11 @@ async function api(method, url, body) {
     location.replace("/login");
     throw new Error("請重新登入");
   }
-  if (r.status === 403) throw new Error("沒有權限");
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) {
+    const e = new Error(r.status === 403 ? "沒有權限" : `HTTP ${r.status}`);
+    e.status = r.status;
+    throw e;
+  }
   return r.json();
 }
 
@@ -70,9 +73,13 @@ async function loadDevices() {
     tr.addEventListener("click", () => selectDevice(tr.dataset.id)));
 }
 
-async function loadVitals() {
-  if (!selected) return;
-  const rows = await api("GET", `/api/devices/${encodeURIComponent(selected)}/vitals`);
+// Every load is for one device. If the user clicked another device while the
+// request was in flight, the answer is stale: throw it away instead of showing
+// device A's data (or permission buttons) under device B's name.
+async function loadVitals(device) {
+  if (!device) return;
+  const rows = await api("GET", `/api/devices/${encodeURIComponent(device)}/vitals`);
+  if (device !== selected) return;
   $("vitals").innerHTML = rows.slice(0, 20).map(v => `<tr>
       <td>${fmtTime(v.received_at)}</td>
       <td class="${v.heart_rate > 120 || v.heart_rate < 50 ? "alert" : ""}">${esc(v.heart_rate)}</td>
@@ -81,46 +88,63 @@ async function loadVitals() {
     </tr>`).join("") || '<tr><td colspan="4">無資料</td></tr>';
 }
 
+// Remove health data / permission rows from the screen (e.g. access was revoked).
+function clearDeviceDetails(message) {
+  $("vitals").innerHTML = `<tr><td colspan="4">${esc(message)}</td></tr>`;
+  $("perms").innerHTML = "";
+  $("perm-section").hidden = true;
+}
+
 async function selectDevice(id) {
   selected = id;
   $("vitals-device").textContent = `– ${id}`;
   $("perm-device").textContent = `– ${id}`;
   document.querySelectorAll("#devices tr").forEach(tr =>
     tr.classList.toggle("selected", tr.dataset.id === id));
+  clearDeviceDetails("載入中…");
   try {
-    await loadVitals();
-    if (me.role === "family") await loadPermissions();
-  } catch (e) { showError(e); }
+    await loadVitals(id);
+    if (me.role === "family") await loadPermissions(id);
+  } catch (e) { handleDeviceError(id, e); }
+}
+
+function handleDeviceError(device, e) {
+  if (device !== selected) return;            // error from an old request
+  if (e.status === 403) clearDeviceDetails("沒有權限查看此裝置");
+  showError(e);
 }
 
 // ---------- permissions (family) ----------
 
-async function loadPermissions() {
-  if (!selected) return;
+async function loadPermissions(device) {
+  if (!device) return;
+  const perms = await api("GET", `/api/devices/${encodeURIComponent(device)}/permissions`);
+  if (device !== selected) return;
   $("perm-section").hidden = false;
-  const perms = await api("GET", `/api/devices/${encodeURIComponent(selected)}/permissions`);
   $("perms").innerHTML = perms.map(p => `<tr>
       <td>${esc(p.user_id)}</td><td>${esc(p.username)}</td>
       <td>${esc(ROLE_NAMES[p.role] || p.role)}</td><td>${fmtTime(p.granted_at)}</td>
-      <td><button type="button" data-revoke="${esc(p.user_id)}">移除</button></td>
+      <td><button type="button" data-device="${esc(device)}" data-revoke="${esc(p.user_id)}">移除</button></td>
     </tr>`).join("") || '<tr><td colspan="5">尚未授權其他人</td></tr>';
   $("perms").querySelectorAll("button[data-revoke]").forEach(b =>
-    b.addEventListener("click", () => changePermission("DELETE", b.dataset.revoke)));
+    b.addEventListener("click", () => changePermission("DELETE", b.dataset.device, b.dataset.revoke)));
 }
 
-async function changePermission(method, userId) {
+// `device` is fixed when the button/form is used, never read from `selected`
+// later, so a click can't apply to a different device than the one shown.
+async function changePermission(method, device, userId) {
   const verb = method === "PUT" ? "授權給" : "移除";
-  if (!confirm(`確定要${verb}使用者 ${userId} 查看 ${selected}？`)) return;
+  if (!confirm(`確定要${verb}使用者 ${userId} 查看 ${device}？`)) return;
   try {
-    await api(method, `/api/devices/${encodeURIComponent(selected)}/permissions/${encodeURIComponent(userId)}`);
-    await loadPermissions();
-  } catch (e) { showError(e); }
+    await api(method, `/api/devices/${encodeURIComponent(device)}/permissions/${encodeURIComponent(userId)}`);
+    if (device === selected) await loadPermissions(device);
+  } catch (e) { handleDeviceError(device, e); }
 }
 
 $("grant-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const id = $("grant-user").value;
-  if (/^[1-9][0-9]*$/.test(id)) changePermission("PUT", id);
+  if (selected && /^[1-9][0-9]*$/.test(id)) changePermission("PUT", selected, id);
 });
 
 // ---------- Telegram (family, caregiver) ----------
@@ -145,23 +169,26 @@ $("unbind").addEventListener("click", async () => {
 
 // ---------- logout ----------
 
+// Only leave the page once the server confirms the session is gone; otherwise
+// the user would think they logged out while the session is still valid.
 $("logout").addEventListener("click", async () => {
   try {
-    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
-  } finally {
+    const r = await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+    if (!r.ok) throw new Error(`登出失敗（HTTP ${r.status}），請再試一次`);
     location.replace("/login");
-  }
+  } catch (e) { showError(e); }
 });
 
 // ---------- start ----------
 
 async function refresh() {
+  const device = selected;
   try {
     await loadDevices();
-    await loadVitals();
+    await loadVitals(device);
     $("error").hidden = true;
     $("updated").textContent = `更新於 ${new Date().toLocaleTimeString()}`;
-  } catch (e) { showError(e); }
+  } catch (e) { handleDeviceError(device, e); }
 }
 
 async function start() {

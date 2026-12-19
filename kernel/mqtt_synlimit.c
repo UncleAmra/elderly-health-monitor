@@ -3,7 +3,7 @@
  * mqtt_synlimit - Netfilter connection rate limiter for the MQTT TLS port.
  *
  * Counts incoming TCP SYN packets (new connection attempts) to port 8883,
- * per source address (IPv4 and IPv6), in a fixed time window. When one
+ * per source (IPv4 address, or IPv6 /64 prefix), in a fixed time window. When one
  * source sends more than `max_syn` SYNs inside `window_ms`, further SYNs
  * from it are dropped until the window ends, and the drop is logged to dmesg.
  *
@@ -123,7 +123,7 @@ static unsigned int check_source(const struct in6_addr *saddr)
 			pr_warn("mqtt_synlimit: DROP SYN from %pI4 to port %u (more than %u SYN in %u ms)\n",
 				&saddr->s6_addr32[3], port, max_syn, window_ms);
 		else
-			pr_warn("mqtt_synlimit: DROP SYN from %pI6c to port %u (more than %u SYN in %u ms)\n",
+			pr_warn("mqtt_synlimit: DROP SYN from %pI6c/64 to port %u (more than %u SYN in %u ms)\n",
 				saddr, port, max_syn, window_ms);
 	}
 	return NF_DROP;
@@ -154,6 +154,7 @@ static unsigned int synlimit_hook_v6(void *priv, struct sk_buff *skb,
 {
 	struct ipv6hdr *ip6h;
 	struct tcphdr _tcph, *tcph;
+	struct in6_addr saddr;
 	u8 nexthdr;
 	__be16 frag_off;
 	int offset;
@@ -176,7 +177,15 @@ static unsigned int synlimit_hook_v6(void *priv, struct sk_buff *skb,
 	if (!tcph || !is_new_conn_to_port(tcph))
 		return NF_ACCEPT;
 
-	return check_source(&ip6h->saddr);
+	/*
+	 * Key IPv6 by its /64 prefix. One host normally owns a whole /64, so
+	 * keying by the full address would let an attacker use a new source
+	 * address for every SYN and get a fresh max_syn allowance each time.
+	 */
+	saddr = ip6h->saddr;
+	saddr.s6_addr32[2] = 0;
+	saddr.s6_addr32[3] = 0;
+	return check_source(&saddr);
 }
 
 static struct nf_hook_ops synlimit_ops[] = {
