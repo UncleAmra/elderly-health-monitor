@@ -47,7 +47,10 @@ async function api(method, url, body) {
     e.status = r.status;
     throw e;
   }
-  return r.json();
+  // Some responses (e.g. DELETE) may have no body (HTTP 204): don't crash on them.
+  if (r.status === 204) return null;
+  const text = await r.text();
+  return text ? JSON.parse(text) : null;
 }
 
 function showError(e) {

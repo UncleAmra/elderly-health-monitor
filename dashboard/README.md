@@ -40,7 +40,10 @@ python dashboard/dev_server.py      # http://127.0.0.1:8000 ，/api 會轉給 12
 
 ```bash
 cd ~/elderly-health-monitor/certs
-openssl genrsa -out web.key 2048
+chmod 700 .                       # certs 資料夾只有自己能進入
+(umask 077 && openssl genrsa -out web.key 2048)   # 私鑰一產生就是 600，其他使用者不能讀
+chmod 600 web.key                 # 已經產生過的 web.key 也要補上
+ls -l web.key                     # 應顯示 -rw-------
 openssl req -new -key web.key -subj "/C=TW/O=Group4 IoT/CN=elderly.local" -out web.csr
 hostname -I        # 記下 VM 的 IP
 ```
@@ -61,11 +64,14 @@ sudo apt install -y nginx
 sudo mkdir -p /etc/nginx/certs
 sudo cp certs/web.crt /etc/nginx/certs/web.crt
 sudo cp certs/web.key /etc/nginx/certs/web.key
+sudo chown root:root /etc/nginx/certs/web.key
 sudo chmod 600 /etc/nginx/certs/web.key
 sudo cp deploy/nginx/elderly-health.conf /etc/nginx/sites-available/elderly-health
 sudo ln -sf /etc/nginx/sites-available/elderly-health /etc/nginx/sites-enabled/elderly-health
 sudo rm -f /etc/nginx/sites-enabled/default
 chmod o+x ~ ~/elderly-health-monitor ~/elderly-health-monitor/dashboard   # 讓 nginx 讀得到靜態檔
+# o+x 只開放「穿過」資料夾，不能列出內容；certs/ 是 700、web.key 是 600，其他使用者仍讀不到私鑰
+ls -ld certs && ls -l certs/web.key   # 應為 drwx------ 與 -rw-------
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
