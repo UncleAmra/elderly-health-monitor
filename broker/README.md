@@ -50,3 +50,41 @@ mosquitto_pub -h localhost -p 8883 \
 | backend 讀 `elder/+/vitals` | 成功 | ✅ 收到 dev01 資料 |
 | backend 寫 `elder/backend/vitals` | 拒絕 | ✅ `Denied PUBLISH` |
 | backend 寫 `elder/dev01/vitals` | 拒絕 | ✅ `Denied PUBLISH` |
+
+## 憑證撤銷（CRL）
+
+裝置遺失或被偷時，持有者仍有合法憑證可以連線，所以要由 CA 撤銷，broker 才會拒絕。
+
+### 設定
+`mosquitto.conf` 的 8883 listener 加上：
+
+~~~
+crlfile /path/to/certs/ca.crl
+~~~
+
+CA 資料庫（index.txt、crlnumber、ca.cnf）只放在 CA 管理者本機的 `~/iot-ca-backup/ca-db`，不進 repo；`*.crl` 也被 .gitignore 擋掉，和其他憑證一樣手動部署。
+
+### 撤銷流程
+
+~~~bash
+# 1. 在 CA 資料庫登記撤銷（原因：金鑰外洩）
+openssl ca -config ~/iot-ca-backup/ca-db/ca.cnf -cert certs/ca.crt -keyfile certs/ca.key \
+  -revoke certs/<device>.crt -crl_reason keyCompromise
+# 2. 產生新的 CRL（由 CA 簽章，無法竄改）
+openssl ca -config ~/iot-ca-backup/ca-db/ca.cnf -cert certs/ca.crt -keyfile certs/ca.key \
+  -gencrl -out certs/ca.crl
+# 3. 重新啟動 broker 讓它讀新的 CRL
+~~~
+
+### 測試結果（用測試裝置 dev03 模擬「手錶遺失」）
+
+| 步驟 | 結果 |
+|---|---|
+| 撤銷前 dev03 連線 | `as dev03 (... u'dev03')`，資料正常轉給 backend |
+| 撤銷後 dev03 連線 | broker：`certificate verify failed` → 斷線，連 MQTT 層都進不去 |
+| `openssl verify -crl_check` dev03 | `error 23 ... certificate revoked` |
+| `openssl verify -crl_check` dev01 | `OK`，dev01 仍正常連線，不受影響 |
+
+### 注意
+- CRL 有效期 30 天（`Next Update`）。過期後 broker 會拒絕所有裝置，正式環境要排程定期重新產生 CRL。
+- broker 只在啟動時讀 CRL，更新後要重啟（或送 SIGHUP）。
