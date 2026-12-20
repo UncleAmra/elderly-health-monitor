@@ -1,0 +1,77 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
+import alert
+from alert import check_reading
+from unittest import mock
+
+
+def rows(*heart_rates):
+    """模擬 get_vitals() 的結果（最新在前，fall/motion 是 0/1）"""
+    return [{"heart_rate": hr, "fall": 0, "motion": 1} for hr in heart_rates]
+
+
+def reading(hr, fall=False):
+    """模擬剛收到的 MQTT 資料（fall/motion 是 True/False）"""
+    return {"device_id": "dev01", "heart_rate": hr, "fall": fall, "motion": not fall}
+
+
+class TestCheckReading(unittest.TestCase):
+    def test_normal(self):
+        self.assertEqual(check_reading(reading(80), rows(80, 75, 78)), [])
+
+    def test_high_three_times(self):
+        self.assertEqual(check_reading(reading(130), rows(130, 135, 128)), ["hr_high"])
+
+    def test_high_only_once_is_ignored(self):
+        self.assertEqual(check_reading(reading(130), rows(130, 80, 78)), [])
+
+    def test_low_three_times(self):
+        self.assertEqual(check_reading(reading(45), rows(45, 42, 48)), ["hr_low"])
+
+    def test_fall_alerts_immediately(self):
+        self.assertEqual(check_reading(reading(85, fall=True), rows(85)), ["fall"])
+
+    def test_not_enough_history(self):
+        self.assertEqual(check_reading(reading(130), rows(130, 135)), [])
+
+
+class TestCooldown(unittest.TestCase):
+    def setUp(self):
+        alert._last_sent.clear()
+
+    def test_second_alert_within_cooldown_is_skipped(self):
+        self.assertTrue(alert.should_send("dev01", "fall", now=0))
+        self.assertFalse(alert.should_send("dev01", "fall", now=10))
+        self.assertTrue(alert.should_send("dev01", "fall", now=301))
+
+    def test_cooldown_is_per_device_and_type(self):
+        self.assertTrue(alert.should_send("dev01", "fall", now=0))
+        self.assertTrue(alert.should_send("dev02", "fall", now=1))
+        self.assertTrue(alert.should_send("dev01", "hr_high", now=2))
+
+    def test_failed_send_releases_cooldown(self):
+        self.assertTrue(alert.should_send("dev01", "fall", now=0))
+        with mock.patch.object(alert, "_send_telegram", return_value=False):
+            alert._deliver("dev01", "fall", "123", "msg", sent_at=0)
+        # 發送失敗 → 下一筆異常應該可以馬上重試
+        self.assertTrue(alert.should_send("dev01", "fall", now=3))
+
+    def test_successful_send_keeps_cooldown(self):
+        self.assertTrue(alert.should_send("dev01", "fall", now=0))
+        with mock.patch.object(alert, "_send_telegram", return_value=True):
+            alert._deliver("dev01", "fall", "123", "msg", sent_at=0)
+        self.assertFalse(alert.should_send("dev01", "fall", now=3))
+
+    def test_old_failure_does_not_clear_newer_cooldown(self):
+        alert.should_send("dev01", "fall", now=0)
+        alert.release_cooldown("dev01", "fall", 0)       # 第一次失敗
+        alert.should_send("dev01", "fall", now=3)        # 第二次登記（假設成功）
+        alert.release_cooldown("dev01", "fall", 0)       # 舊的失敗回報晚到
+        self.assertFalse(alert.should_send("dev01", "fall", now=5))
+
+
+if __name__ == "__main__":
+    unittest.main()
