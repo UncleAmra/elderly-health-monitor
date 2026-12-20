@@ -79,7 +79,14 @@ def should_send(device_id, alert_type, now=None):
         return True
 
 
-def build_message(device_id, alert_type):
+# 依角色決定最後一行：照護者（caregiver）沒有 dashboard 權限，不叫他登入
+NEXT_STEP = {
+    "family": "請登入系統查看詳細資料。",
+    "caregiver": "請立即前往查看或聯絡家屬。",
+}
+
+
+def build_message(device_id, alert_type, role="family"):
     """資料最小化：只放裝置、狀況、時間，不放心率等健康數值。"""
     now = datetime.now(TW_TIME).strftime("%Y-%m-%d %H:%M:%S")
     return (
@@ -87,8 +94,27 @@ def build_message(device_id, alert_type):
         f"裝置：{device_id}\n"
         f"狀況：{ALERT_TEXT.get(alert_type, alert_type)}\n"
         f"時間：{now}\n"
-        "請登入系統查看詳細資料。"
+        f"{NEXT_STEP.get(role, NEXT_STEP['family'])}"
     )
+
+
+def get_recipients(device_id):
+    """收件人 = 對這台裝置有權限、且已驗證 Telegram 綁定的家屬／照護者。
+    回傳 [(chat_id, role), ...]。
+    沒有任何人綁定時，才退回 .env 的 TELEGRAM_CHAT_ID（Demo／管理者用）。"""
+    try:
+        from database import get_alert_recipients
+        rows = get_alert_recipients(device_id)
+    except Exception as error:
+        print(f"[Alert] 查詢收件人失敗：{type(error).__name__}")
+        rows = []
+    recipients = [(str(r["telegram_chat_id"]), r["role"]) for r in rows]
+    if not recipients:
+        fallback = os.getenv("TELEGRAM_CHAT_ID")
+        if fallback:
+            print(f"[Alert] {device_id} 沒有已綁定的收件人，改用預設 TELEGRAM_CHAT_ID")
+            recipients = [(fallback, "family")]
+    return recipients
 
 
 def release_cooldown(device_id, alert_type, sent_at):
@@ -119,9 +145,13 @@ def _send_telegram(chat_id, text):
         return False
 
 
-def _deliver(device_id, alert_type, chat_id, text, sent_at):
-    """實際發送；失敗就取消冷卻，避免警報被吃掉 5 分鐘。"""
-    if not _send_telegram(chat_id, text):
+def _deliver(device_id, alert_type, recipients, sent_at):
+    """發給每一位收件人；全部失敗才取消冷卻（至少一人收到就算通知成功）。"""
+    results = [
+        _send_telegram(chat_id, build_message(device_id, alert_type, role))
+        for chat_id, role in recipients
+    ]
+    if not any(results):
         release_cooldown(device_id, alert_type, sent_at)
         print(f"[Alert] 發送失敗，已取消冷卻，下一筆異常會重試：{device_id} {alert_type}")
 
@@ -133,10 +163,13 @@ def send_alert(device_id, alert_type):
     if not should_send(device_id, alert_type, sent_at):
         print(f"[Alert] 冷卻中，略過：{device_id} {alert_type}")
         return
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    text = build_message(device_id, alert_type)
+    recipients = get_recipients(device_id)
+    if not recipients:
+        release_cooldown(device_id, alert_type, sent_at)
+        print(f"[Alert] {device_id} 沒有任何收件人，略過")
+        return
     threading.Thread(
         target=_deliver,
-        args=(device_id, alert_type, chat_id, text, sent_at),
+        args=(device_id, alert_type, recipients, sent_at),
         daemon=True,
     ).start()
