@@ -180,12 +180,19 @@ def get_server_time():
 
 def update_device(conn, device_id, received_at):
     """登記裝置或更新最後收到訊息的時間。"""
-    conn.execute("""
-        INSERT INTO devices (device_id, last_seen)
-        VALUES (?, ?)
-        ON CONFLICT(device_id)
-        DO UPDATE SET last_seen = excluded.last_seen
-    """, (device_id, received_at))
+    # UPDATE-then-INSERT instead of UPSERT (ON CONFLICT DO UPDATE needs
+    # SQLite 3.24+; the Ubuntu 18.04 VM has 3.22).
+    cursor = conn.execute("""
+        UPDATE devices
+        SET last_seen = ?
+        WHERE device_id = ?
+    """, (received_at, device_id))
+
+    if cursor.rowcount == 0:
+        conn.execute("""
+            INSERT INTO devices (device_id, last_seen)
+            VALUES (?, ?)
+        """, (device_id, received_at))
 
 
 def save_vitals(device_id, data, received_at):
@@ -547,7 +554,7 @@ def assign_family_device(user_id, device_id):
     try:
         with conn:
             cursor = conn.execute("""
-                INSERT INTO device_permissions (
+                INSERT OR IGNORE INTO device_permissions (
                     user_id,
                     device_id,
                     granted_at
@@ -561,7 +568,6 @@ def assign_family_device(user_id, device_id):
                       FROM devices
                       WHERE device_id = ?
                   )
-                ON CONFLICT(user_id, device_id) DO NOTHING
             """, (
                 device_id,
                 get_server_time(),
@@ -585,7 +591,7 @@ def grant_device_permission(family_id, target_user_id, device_id):
     try:
         with conn:
             cursor = conn.execute("""
-                INSERT INTO device_permissions (
+                INSERT OR IGNORE INTO device_permissions (
                     user_id,
                     device_id,
                     granted_at
@@ -603,7 +609,6 @@ def grant_device_permission(family_id, target_user_id, device_id):
                         AND owner.role = ?
                         AND permission.device_id = ?
                   )
-                ON CONFLICT(user_id, device_id) DO NOTHING
             """, (
                 device_id,
                 get_server_time(),
@@ -853,7 +858,7 @@ def create_telegram_bind_code(user_id):
     try:
         with conn:
             cursor = conn.execute("""
-                INSERT INTO telegram_bind_codes (
+                INSERT OR REPLACE INTO telegram_bind_codes (
                     user_id,
                     code_hash,
                     created_at,
@@ -863,10 +868,6 @@ def create_telegram_bind_code(user_id):
                 FROM users
                 WHERE id = ?
                   AND role IN (?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    code_hash = excluded.code_hash,
-                    created_at = excluded.created_at,
-                    expires_at = excluded.expires_at
             """, (
                 code_hash,
                 now.isoformat(),
