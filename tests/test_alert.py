@@ -55,14 +55,14 @@ class TestCooldown(unittest.TestCase):
     def test_failed_send_releases_cooldown(self):
         self.assertTrue(alert.should_send("dev01", "fall", now=0))
         with mock.patch.object(alert, "_send_telegram", return_value=False):
-            alert._deliver("dev01", "fall", "123", "msg", sent_at=0)
+            alert._deliver("dev01", "fall", [("123", "family")], sent_at=0)
         # 發送失敗 → 下一筆異常應該可以馬上重試
         self.assertTrue(alert.should_send("dev01", "fall", now=3))
 
     def test_successful_send_keeps_cooldown(self):
         self.assertTrue(alert.should_send("dev01", "fall", now=0))
         with mock.patch.object(alert, "_send_telegram", return_value=True):
-            alert._deliver("dev01", "fall", "123", "msg", sent_at=0)
+            alert._deliver("dev01", "fall", [("123", "family")], sent_at=0)
         self.assertFalse(alert.should_send("dev01", "fall", now=3))
 
     def test_old_failure_does_not_clear_newer_cooldown(self):
@@ -71,6 +71,40 @@ class TestCooldown(unittest.TestCase):
         alert.should_send("dev01", "fall", now=3)        # 第二次登記（假設成功）
         alert.release_cooldown("dev01", "fall", 0)       # 舊的失敗回報晚到
         self.assertFalse(alert.should_send("dev01", "fall", now=5))
+
+
+class TestRecipients(unittest.TestCase):
+    def setUp(self):
+        alert._last_sent.clear()
+
+    def test_uses_bound_recipients(self):
+        rows = [{"telegram_chat_id": "111", "role": "family"},
+                {"telegram_chat_id": "222", "role": "caregiver"}]
+        with mock.patch("database.get_alert_recipients", return_value=rows), \
+             mock.patch.dict("os.environ", {"TELEGRAM_CHAT_ID": "999"}):
+            self.assertEqual(alert.get_recipients("dev01"),
+                             [("111", "family"), ("222", "caregiver")])
+
+    def test_fallback_when_nobody_bound(self):
+        with mock.patch("database.get_alert_recipients", return_value=[]), \
+             mock.patch.dict("os.environ", {"TELEGRAM_CHAT_ID": "999"}):
+            self.assertEqual(alert.get_recipients("dev01"), [("999", "family")])
+
+    def test_caregiver_message_does_not_ask_to_login(self):
+        self.assertIn("登入", alert.build_message("dev01", "fall", "family"))
+        self.assertNotIn("登入", alert.build_message("dev01", "fall", "caregiver"))
+
+    def test_one_success_keeps_cooldown(self):
+        alert.should_send("dev01", "fall", now=0)
+        with mock.patch.object(alert, "_send_telegram", side_effect=[False, True]):
+            alert._deliver("dev01", "fall", [("111", "family"), ("222", "caregiver")], sent_at=0)
+        self.assertFalse(alert.should_send("dev01", "fall", now=3))
+
+    def test_all_fail_releases_cooldown(self):
+        alert.should_send("dev01", "fall", now=0)
+        with mock.patch.object(alert, "_send_telegram", return_value=False):
+            alert._deliver("dev01", "fall", [("111", "family"), ("222", "caregiver")], sent_at=0)
+        self.assertTrue(alert.should_send("dev01", "fall", now=3))
 
 
 if __name__ == "__main__":
